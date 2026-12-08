@@ -7,7 +7,7 @@ import { PixelRatio } from '../../../../base/browser/pixelRatio.js';
 import { $, Dimension, addStandardDisposableListener, append } from '../../../../base/browser/dom.js';
 import { IListAccessibilityProvider } from '../../../../base/browser/ui/list/listWidget.js';
 import { ITableContextMenuEvent, ITableRenderer, ITableVirtualDelegate } from '../../../../base/browser/ui/table/table.js';
-import { binarySearch2 } from '../../../../base/common/arrays.js';
+import { binarySearch2, range } from '../../../../base/common/arrays.js';
 import { Color } from '../../../../base/common/color.js';
 import { Emitter } from '../../../../base/common/event.js';
 import { Disposable, IDisposable, dispose } from '../../../../base/common/lifecycle.js';
@@ -47,7 +47,16 @@ import { IEditorGroup } from '../../../services/editor/common/editorGroupsServic
 import { IContextMenuService } from '../../../../platform/contextview/browser/contextView.js';
 import { IMenu, IMenuService, MenuId } from '../../../../platform/actions/common/actions.js';
 import { CommandsRegistry } from '../../../../platform/commands/common/commands.js';
-import { COPY_ADDRESS_ID, COPY_ADDRESS_LABEL } from '../../../../workbench/contrib/debug/browser/debugCommands.js';
+import { COPY_ADDRESS_ID, COPY_ADDRESS_LABEL, COPY_INSTRUCTION_ID, COPY_INSTRUCTION_LABEL, COPY_SELECTION_INSTRUCTIONS_ID, COPY_SELECTION_INSTRUCTIONS_LABEL, COPY_SELECTION_FULL_ID, COPY_SELECTION_FULL_LABEL, COPY_ALL_INSTRUCTIONS_ID, COPY_ALL_INSTRUCTIONS_LABEL, TOGGLE_MACHINE_CODE_ID, TOGGLE_MACHINE_CODE_LABEL, TOGGLE_DISASM_MODE_ID, TOGGLE_DISASM_MODE_LABEL } from '../../../../workbench/contrib/debug/browser/debugCommands.js';
+
+/**
+ * Disassembly text mode. The text itself comes from the debug adapter's
+ * `disassemble` request: 'symbol' sends `resolveSymbols: true` (adapter
+ * resolves variable/function names), 'raw' sends `resolveSymbols: false`
+ * (plain registers + offsets, as produced by the engine itself).
+ */
+export type DisasmMode = 'symbol' | 'raw' | 'compound';
+
 import { IClipboardService } from '../../../../platform/clipboard/common/clipboardService.js';
 import { getFlatContextMenuActions } from '../../../../platform/actions/browser/menuEntryActionViewItem.js';
 
@@ -65,9 +74,16 @@ export interface IDisassembledInstructionEntry {
 	showSourceLocation?: boolean;
 	/** Original instruction from the debugger */
 	instruction: DebugProtocol.DisassembledInstruction;
+	/** Raw (registers + offsets) text for this instruction, fetched with `resolveSymbols: false` when in compound mode. */
+	rawInstruction?: string;
 	/** Parsed instruction address */
 	address: bigint;
 }
+
+// The currently active disassembly view (set in createEditor). Used by copy commands
+// that need access to the whole table (copy selection / copy all), not just the
+// single right-clicked element.
+let _activeDisassemblyView: DisassemblyView | undefined;
 
 // Special entry as a placeholer when disassembly is not available
 const disassemblyNotAvailable: IDisassembledInstructionEntry = {
@@ -95,6 +111,10 @@ export class DisassemblyView extends EditorPane {
 	private _previousDebuggingState: State;
 	private _instructionBpList: readonly IInstructionBreakpoint[] = [];
 	private _enableSourceCodeRender: boolean = true;
+	/** Whether to show the raw instruction bytes (machine code) column. */
+	private _showMachineCode: boolean = true;
+	/** Disassembly text mode: symbolized (default) / raw (registers+offsets) / compound (both). */
+	private _disasmMode: DisasmMode = 'symbol';
 	private _loadingLock: boolean = false;
 	private readonly _referenceToMemoryAddress = new Map<string, bigint>();
 	private menu: IMenu;
@@ -201,6 +221,107 @@ export class DisassemblyView extends EditorPane {
 		return { reference, offset, address: element.address };
 	}
 
+	getShowMachineCode(): boolean {
+		return this._showMachineCode;
+	}
+
+	setShowMachineCode(show: boolean): void {
+		this._showMachineCode = show;
+		this.forceRerender();
+	}
+
+	getDisasmMode(): DisasmMode {
+		return this._disasmMode;
+	}
+
+	setDisasmMode(mode: DisasmMode): void {
+		if (mode === this._disasmMode) {
+			return;
+		}
+		this._disasmMode = mode;
+		// The text itself depends on the `resolveSymbols` flag of the DAP
+		// `disassemble` request, so refetch the visible range (a plain re-render
+		// would keep the old text).
+		const ref = this.focusedInstructionReference;
+		if (ref) {
+			this.reloadDisassembly(ref, 0);
+		} else {
+			this.forceRerender();
+		}
+	}
+
+	/**
+	 * Force all rows to re-render. `rerender()` is a no-op when the list does not
+	 * support dynamic heights (true for the disassembly view), so we re-splice the
+	 * existing elements to make the renderers run again.
+	 */
+	private forceRerender(): void {
+		const da = this._disassembledInstructions;
+		if (!da || da.length === 0) {
+			return;
+		}
+		const elements: IDisassembledInstructionEntry[] = [];
+		for (let i = 0; i < da.length; i++) {
+			elements.push(da.row(i));
+		}
+		da.splice(0, da.length, elements);
+	}
+
+	/** Raw (registers + offsets) text for an instruction, per the current mode. */
+	getRawInstructionText(element: IDidassembledInstructionEntry): string {
+		if (this._disasmMode === 'symbol') {
+			return '';
+		}
+		if (this._disasmMode === 'raw') {
+			// In raw mode the fetched text is already raw (resolveSymbols: false).
+			return '';
+		}
+		return element.rawInstruction ?? '';
+	}
+
+	/** Text of all currently visible (rendered) instructions, one per line. */
+	getVisibleInstructionText(): string {
+		const table = this._disassembledInstructions;
+		if (!table) {
+			return '';
+		}
+		const lines: string[] = [];
+		for (let i = 0; i < table.length; i++) {
+			const e = table.row(i);
+			if (e && e.instruction) {
+				lines.push(e.instruction.instruction);
+			}
+		}
+		return lines.join('\n');
+	}
+
+	/**
+	 * Text of the currently selected instructions (drag/multi-select), one per line.
+	 * With `withAddressAndBytes`, each line is prefixed with the instruction
+	 * address and raw machine-code bytes (e.g. `0x...  8B 04 24  mov eax,[rsp]`),
+	 * matching what the disassembly view shows in its columns.
+	 */
+	getSelectedInstructionText(withAddressAndBytes = false): string {
+		const table = this._disassembledInstructions;
+		if (!table) {
+			return '';
+		}
+		const selected = table.getSelection(); // number[] (row indices)
+		const lines: string[] = [];
+		for (const idx of selected) {
+			const e = table.row(idx);
+			if (e && e.instruction) {
+				if (withAddressAndBytes) {
+					const bytes = e.instruction.instructionBytes || '';
+					lines.push(`${e.instruction.address}  ${bytes.padEnd(24, ' ')}  ${e.instruction.instruction}`.replace(/\s+$/, ''));
+				} else {
+					lines.push(e.instruction.instruction);
+				}
+			}
+		}
+		return lines.join('\n');
+	}
+
 	protected createEditor(parent: HTMLElement): void {
 		this._enableSourceCodeRender = this._configurationService.getValue<IDebugConfiguration>('debug').disassemblyView.showSourceCode;
 		const lineHeight = this.fontInfo.lineHeight;
@@ -255,15 +376,55 @@ export class DisassemblyView extends EditorPane {
 				overrideStyles: {
 					listBackground: editorBackground
 				},
-				multipleSelectionSupport: false,
+				multipleSelectionSupport: true,
 				setRowLineHeight: false,
 				openOnSingleClick: false,
 				accessibilityProvider: new AccessibilityProvider(),
-				mouseSupport: false
+				mouseSupport: true
 			}
 		)) as WorkbenchTable<IDisassembledInstructionEntry>;
 
 		this._disassembledInstructions.domNode.classList.add('disassembly-view');
+
+		// Track the active view so copy commands (selection / all) can reach the table.
+		_activeDisassemblyView = this;
+
+		// Mouse drag selection: press on a row, drag to extend the selection range.
+		// The base list widget only supports click / ctrl+click / shift+click, so we
+		// add drag selection here via the table's public mouse events. After the drag
+		// ends, the list's click handler resets the selection to the single clicked row;
+		// we re-apply the drag range in the (later) click event to keep it.
+		{
+			const table = this._disassembledInstructions;
+			let dragAnchor: number | undefined = undefined;
+			let dragMoved = false;
+			let lastDragRange: number[] = [];
+			this._register(table.onMouseDown(e => {
+				if (e.browserEvent.button === 0 && typeof e.index === 'number') {
+					dragAnchor = e.index;
+					dragMoved = false;
+				}
+			}));
+			this._register(table.onMouseMove(e => {
+				if (dragAnchor === undefined || !(e.browserEvent.buttons & 1) || typeof e.index !== 'number') {
+					return;
+				}
+				dragMoved = true;
+				lastDragRange = range(Math.min(dragAnchor, e.index), Math.max(dragAnchor, e.index) + 1);
+				table.setSelection(lastDragRange, e.browserEvent);
+			}));
+			this._register(table.onMouseUp(() => {
+				dragAnchor = undefined;
+			}));
+			this._register(table.onMouseClick(() => {
+				if (dragMoved) {
+					dragMoved = false;
+					if (lastDragRange.length > 0) {
+						table.setSelection(lastDragRange);
+					}
+				}
+			}));
+		}
 
 		if (this.focusedInstructionReference) {
 			this.reloadDisassembly(this.focusedInstructionReference, 0);
@@ -438,7 +599,17 @@ export class DisassemblyView extends EditorPane {
 	/** Loads disasembled instructions. Returns the number of instructions that were loaded. */
 	private async loadDisassembledInstructions(instructionReference: string, offset: number, instructionOffset: number, instructionCount: number): Promise<number> {
 		const session = this.debugSession;
-		const resultEntries = await session?.disassemble(instructionReference, offset, instructionOffset, instructionCount);
+		// 'symbol' mode: adapter resolves names; 'raw'/'compound': adapter returns
+		// plain registers + offsets (resolveSymbols: false).
+		const resolveSymbols = this._disasmMode === 'symbol';
+		const resultEntries = await session?.disassemble(instructionReference, offset, instructionOffset, instructionCount, resolveSymbols);
+
+		// Compound mode: also fetch the raw text (same range, resolveSymbols: false)
+		// and attach it to each entry for the "symbol ; raw" rendering.
+		let rawEntries: DebugProtocol.DisassembledInstruction[] | undefined;
+		if (this._disasmMode === 'compound' && session) {
+			rawEntries = await session.disassemble(instructionReference, offset, instructionOffset, instructionCount, false);
+		}
 
 		// Ensure we always load the baseline instructions so we know what address the instructionReference refers to.
 		if (!this._referenceToMemoryAddress.has(instructionReference) && instructionOffset !== 0) {
@@ -497,6 +668,7 @@ export class DisassemblyView extends EditorPane {
 					instructionOffset: thisInstructionOffset,
 					instruction,
 					address,
+					rawInstruction: rawEntries?.[i]?.instruction,
 				};
 
 				newEntries.push(entry);
@@ -854,7 +1026,7 @@ class InstructionRenderer extends Disposable implements ITableRenderer<IDisassem
 			}
 		}
 
-		if (instruction.instructionBytes) {
+		if (instruction.instructionBytes && this._disassemblyView.getShowMachineCode()) {
 			sb.appendString(instruction.instructionBytes);
 			spacesToAppend = 10;
 			if (instruction.instructionBytes.length < InstructionRenderer.INSTRUCTION_BYTES_MIN_LENGTH) {
@@ -865,7 +1037,21 @@ class InstructionRenderer extends Disposable implements ITableRenderer<IDisassem
 			}
 		}
 
-		sb.appendString(instruction.instruction);
+		// Disassembly text per mode: symbolized (default) / raw (registers+offsets) / compound (both).
+		const mode = this._disassemblyView.getDisasmMode();
+		if (mode === 'raw') {
+			const raw = this._disassemblyView.getRawInstructionText(element);
+			sb.appendString(raw || instruction.instruction);
+		} else if (mode === 'compound') {
+			const raw = this._disassemblyView.getRawInstructionText(element);
+			sb.appendString(instruction.instruction);
+			if (raw) {
+				sb.appendString('   ; raw: ');
+				sb.appendString(raw);
+			}
+		} else {
+			sb.appendString(instruction.instruction);
+		}
 		templateData.instruction.innerText = sb.build();
 
 		this.rerenderBackground(templateData.instruction, templateData.sourcecode, element);
@@ -1019,6 +1205,89 @@ CommandsRegistry.registerCommand({
 		if (entry?.instruction?.address) {
 			const clipboardService = accessor.get(IClipboardService);
 			clipboardService.writeText(entry.instruction.address);
+		}
+	}
+});
+
+// Copy a single instruction (address + raw text) to the clipboard.
+CommandsRegistry.registerCommand({
+	metadata: { description: COPY_INSTRUCTION_LABEL },
+	id: COPY_INSTRUCTION_ID,
+	handler: async (accessor: ServicesAccessor, entry?: IDisassembledInstructionEntry) => {
+		if (entry?.instruction) {
+			const clipboardService = accessor.get(IClipboardService);
+			clipboardService.writeText(entry.instruction.address + '  ' + entry.instruction.instruction);
+		}
+	}
+});
+
+// Copy the currently selected instructions (drag/multi-select) to the clipboard.
+CommandsRegistry.registerCommand({
+	metadata: { description: COPY_SELECTION_INSTRUCTIONS_LABEL },
+	id: COPY_SELECTION_INSTRUCTIONS_ID,
+	handler: async (accessor: ServicesAccessor) => {
+		const view = _activeDisassemblyView;
+		if (view) {
+			const text = view.getSelectedInstructionText();
+			if (text) {
+				accessor.get(IClipboardService).writeText(text);
+			}
+		}
+	}
+});
+
+// Copy the selected instructions WITH address and machine-code bytes to the clipboard.
+CommandsRegistry.registerCommand({
+	metadata: { description: COPY_SELECTION_FULL_LABEL },
+	id: COPY_SELECTION_FULL_ID,
+	handler: async (accessor: ServicesAccessor) => {
+		const view = _activeDisassemblyView;
+		if (view) {
+			const text = view.getSelectedInstructionText(true);
+			if (text) {
+				accessor.get(IClipboardService).writeText(text);
+			}
+		}
+	}
+});
+
+// Copy all currently visible instructions to the clipboard.
+CommandsRegistry.registerCommand({
+	metadata: { description: COPY_ALL_INSTRUCTIONS_LABEL },
+	id: COPY_ALL_INSTRUCTIONS_ID,
+	handler: async (accessor: ServicesAccessor) => {
+		const view = _activeDisassemblyView;
+		if (view) {
+			const text = view.getVisibleInstructionText();
+			if (text) {
+				accessor.get(IClipboardService).writeText(text);
+			}
+		}
+	}
+});
+
+// Toggle whether the raw machine-code (instruction bytes) column is shown.
+CommandsRegistry.registerCommand({
+	metadata: { description: TOGGLE_MACHINE_CODE_LABEL },
+	id: TOGGLE_MACHINE_CODE_ID,
+	handler: async () => {
+		const view = _activeDisassemblyView;
+		if (view) {
+			view.setShowMachineCode(!view.getShowMachineCode());
+		}
+	}
+});
+
+// Cycle the disassembly text mode: symbol -> raw -> compound -> symbol.
+CommandsRegistry.registerCommand({
+	metadata: { description: TOGGLE_DISASM_MODE_LABEL },
+	id: TOGGLE_DISASM_MODE_ID,
+	handler: async () => {
+		const view = _activeDisassemblyView;
+		if (view) {
+			const order: DisasmMode[] = ['symbol', 'raw', 'compound'];
+			const cur = order.indexOf(view.getDisasmMode());
+			view.setDisasmMode(order[(cur + 1) % order.length]);
 		}
 	}
 });
