@@ -1,0 +1,51 @@
+name: Build Disasm VSCode
+on:
+  workflow_dispatch:
+  push:
+    branches: [disasm-fork]
+permissions:
+  contents: read
+env:
+  VSCODE_ARCH: x64
+  VSCODE_SKIP_PRELAUNCH: '1'
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: disasm-fork
+          lfs: true
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+      - name: Setup pnpm
+        run: corepack enable && corepack prepare pnpm@12.16.0 --activate
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+      - name: Build product (Win32 x64)
+        run: pnpm run gulp vscode-win32-x64
+      - name: Zip product
+        shell: pwsh
+        run: |
+          # The gulp build writes the product to buildRoot = path.dirname(repoRoot),
+          # i.e. the PARENT of the checkout dir. Search both the checkout dir and
+          # its parent for the VSCode-win32-x64 folder.
+          $dir = $null
+          foreach ($c in @('VSCode-win32-x64', '../VSCode-win32-x64')) {
+            if (Test-Path $c) { $dir = $c; break }
+          }
+          if (-not $dir) { Write-Error "VSCode-win32-x64 not found in . or .."; exit 1 }
+          Write-Host "Compressing: $dir"
+          Compress-Archive -Path $dir -DestinationPath 'vscode-win32-x64-disasm.zip'
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vscode-disasm-win32-x64
+          path: vscode-win32-x64-disasm.zip
+          if-no-files-found: warn
+
+# build trigger: 20261206-090914 (includes signtool source fix 8130836)

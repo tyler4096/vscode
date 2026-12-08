@@ -484,7 +484,10 @@ function packageTask(platform: string, arch: string, sourceFolderName: string, d
 function hasAuthenticodeSignature(filePath: string): Promise<boolean> {
 	return new Promise((resolve, reject) => {
 		const proc = cp.spawn('signtool.exe', ['verify', '/pa', filePath]);
-		proc.on('error', reject);
+		// If signtool.exe is not available (e.g. on a runner without the Windows SDK
+		// signtool), treat the file as unsigned and skip signature stripping so the
+		// build can proceed (the .node binaries from npm are unsigned anyway).
+		proc.on('error', () => resolve(false));
 		proc.on('exit', code => resolve(code === 0));
 	});
 }
