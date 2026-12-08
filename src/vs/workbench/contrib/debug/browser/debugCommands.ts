@@ -45,6 +45,12 @@ import { showDebugSessionMenu } from './debugSessionPicker.js';
 
 export const ADD_CONFIGURATION_ID = 'debug.addConfiguration';
 export const COPY_ADDRESS_ID = 'editor.debug.action.copyAddress';
+export const COPY_INSTRUCTION_ID = 'editor.debug.action.copyInstruction';
+export const COPY_SELECTION_INSTRUCTIONS_ID = 'editor.debug.action.copySelectionInstructions';
+export const COPY_SELECTION_FULL_ID = 'editor.debug.action.copySelectedInstructionsFull';
+export const COPY_ALL_INSTRUCTIONS_ID = 'editor.debug.action.copyAllInstructions';
+export const TOGGLE_MACHINE_CODE_ID = 'editor.debug.action.toggleMachineCode';
+export const TOGGLE_DISASM_MODE_ID = 'editor.debug.action.toggleDisasmMode';
 export const TOGGLE_BREAKPOINT_ID = 'editor.debug.action.toggleBreakpoint';
 export const TOGGLE_INLINE_BREAKPOINT_ID = 'editor.debug.action.toggleInlineBreakpoint';
 export const COPY_STACK_TRACE_ID = 'debug.copyStackTrace';
@@ -117,6 +123,12 @@ export const CALLSTACK_DOWN_LABEL = nls.localize2('callStackDown', "Navigate Dow
 export const COPY_EVALUATE_PATH_LABEL = nls.localize2('copyAsExpression', "Copy as Expression");
 export const COPY_VALUE_LABEL = nls.localize2('copyValue', "Copy Value");
 export const COPY_ADDRESS_LABEL = nls.localize2('copyAddress', "Copy Address");
+export const COPY_INSTRUCTION_LABEL = nls.localize2('copyInstruction', "Copy Instruction");
+export const COPY_SELECTION_INSTRUCTIONS_LABEL = nls.localize2('copySelectionInstructions', "Copy Selected Instructions");
+export const COPY_SELECTION_FULL_LABEL = nls.localize2('copySelectedInstructionsFull', "Copy Selected Instructions (Address + Bytes)");
+export const COPY_ALL_INSTRUCTIONS_LABEL = nls.localize2('copyAllInstructions', "Copy All Visible Instructions");
+export const TOGGLE_MACHINE_CODE_LABEL = nls.localize2('toggleMachineCode', "Toggle Machine Code");
+export const TOGGLE_DISASM_MODE_LABEL = nls.localize2('toggleDisasmMode', "Toggle Disassembly Mode (Symbol / Raw / Compound)");
 export const ADD_TO_WATCH_LABEL = nls.localize2('addToWatchExpressions', "Add to Watch");
 
 export const SELECT_DEBUG_CONSOLE_LABEL = nls.localize2('selectDebugConsole', "Select Debug Console");
